@@ -1,0 +1,124 @@
+import { OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { Model } from 'mongoose';
+import { MemberType, NotificationChannel, UserRole } from '../../common/enums';
+import { AuditService } from '../audit/audit.service';
+import { AuthenticatedUser } from './interfaces';
+import { CheckExistingAccountDto, MemberLoginDto, RefreshTokenDto, RecoveryOptionsDto, RegisterMemberDto, RequestOtpDto, ResetPinDto, StartLoginDto, StaffLoginDto, VerifyPinLoginDto, VerifyOtpDto } from './dto';
+import { AuthTokens, CheckExistingAccountResult, LoginResult, MemberAuthRepository, StartLoginResult, StaffAuthRepository } from './auth.types';
+import { BranchDocument } from '../members/schemas/branch.schema';
+import { DistrictDocument } from '../members/schemas/district.schema';
+import { MemberDocument } from '../members/schemas/member.schema';
+import { MemberProfilesService } from '../member-profiles/member-profiles.service';
+import { IdentityVerificationService } from '../identity-verification/identity-verification.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { EmailNotificationProvider } from '../notifications/providers/email-notification.provider';
+import { SmsNotificationProvider } from '../notifications/providers/sms-notification.provider';
+import { AuthSessionDocument } from './schemas/auth-session.schema';
+import { DeviceDocument } from './schemas/device.schema';
+export declare class AuthService implements OnModuleInit {
+    private readonly configService;
+    private readonly jwtService;
+    private readonly memberAuthRepository;
+    private readonly staffAuthRepository;
+    private readonly memberModel;
+    private readonly branchModel;
+    private readonly districtModel;
+    private readonly authSessionModel;
+    private readonly deviceModel;
+    private readonly memberProfilesService;
+    private readonly identityVerificationService;
+    private readonly notificationsService;
+    private readonly emailNotificationProvider;
+    private readonly smsNotificationProvider;
+    private readonly auditService;
+    private readonly logger;
+    constructor(configService: ConfigService, jwtService: JwtService, memberAuthRepository: MemberAuthRepository, staffAuthRepository: StaffAuthRepository, memberModel: Model<MemberDocument>, branchModel: Model<BranchDocument>, districtModel: Model<DistrictDocument>, authSessionModel: Model<AuthSessionDocument>, deviceModel: Model<DeviceDocument>, memberProfilesService: MemberProfilesService, identityVerificationService: IdentityVerificationService, notificationsService: NotificationsService, emailNotificationProvider: EmailNotificationProvider, smsNotificationProvider: SmsNotificationProvider, auditService: AuditService);
+    onModuleInit(): Promise<void>;
+    checkExistingAccount(dto: CheckExistingAccountDto): Promise<CheckExistingAccountResult>;
+    registerMember(dto: RegisterMemberDto): Promise<{
+        customerId: string;
+        memberId: string;
+        message: string;
+    }>;
+    loginMember(dto: MemberLoginDto): Promise<LoginResult>;
+    startLogin(dto: StartLoginDto): Promise<StartLoginResult>;
+    verifyPinLogin(dto: VerifyPinLoginDto): Promise<LoginResult>;
+    loginStaff(dto: StaffLoginDto): Promise<LoginResult>;
+    getCurrentSession(currentUser: AuthenticatedUser): Promise<{
+        id: string;
+        role: UserRole.MEMBER | UserRole.SHAREHOLDER_MEMBER;
+        customerId: string;
+        memberType: MemberType;
+        fullName: string;
+        memberNumber: string;
+        branchId: string;
+        districtId: string;
+        branchName: string | undefined;
+        districtName: string | undefined;
+        phone: string;
+        membershipStatus: string;
+        identityVerificationStatus: string;
+        featureFlags: {
+            voting: boolean;
+            schoolPayment: boolean;
+            loans: boolean;
+            savings: boolean;
+            liveChat: boolean;
+        };
+    }>;
+    requestOtp(dto: RequestOtpDto): Promise<{
+        phoneNumber: string;
+        email: string | undefined;
+        purpose: string;
+        deliveryChannel: NotificationChannel;
+        maskedDestination: string;
+        status: string;
+        reference: string;
+        providerStatus: "sent" | "delivered" | "failed";
+    }>;
+    getRecoveryOptions(dto: RecoveryOptionsDto): Promise<{
+        phoneNumber: string;
+        channels: {
+            channel: string;
+            maskedDestination: string;
+        }[];
+    }>;
+    verifyOtp(dto: VerifyOtpDto): Promise<{
+        phoneNumber: string;
+        verified: boolean;
+        status: string;
+    }>;
+    resetPin(dto: ResetPinDto): Promise<{
+        status: string;
+        phoneNumber: string;
+        message: string;
+    }>;
+    logout(currentUser: AuthenticatedUser): Promise<{
+        success: boolean;
+    }>;
+    refreshTokens(currentUser: AuthenticatedUser, _dto: RefreshTokenDto): Promise<AuthTokens>;
+    validateJwtPayload(payload: AuthenticatedUser): Promise<AuthenticatedUser>;
+    private loginPrincipal;
+    private buildFeatureFlags;
+    private buildTokens;
+    private verifyPassword;
+    private generateStandardIdentifiers;
+    private generateDemoIdentifiers;
+    private hashSecret;
+    private resolvePreferredBranch;
+    private isDemoMode;
+    private validateRegistrationInput;
+    private normalizeRegistrationDto;
+    private resolveAnyActiveBranch;
+    private resolveOrCreateDemoBranch;
+    private ensureDemoMemberAccount;
+    private runRegistrationSideEffect;
+    private resolvePhoneNumber;
+    private resolveRequiredPhoneNumber;
+    private generateOtpCode;
+    private maskPhoneNumber;
+    private maskEmail;
+    private normalizePhoneNumber;
+}

@@ -1,0 +1,35 @@
+{
+    "name": "Tsedey Bank",
+    "short_name": "Tsedey Bank",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#024561",
+    "theme_color": "#024561",
+    "description": "Tsedey Bank member banking application.",
+    "orientation": "portrait-primary",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/tsedey-icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/tsedey-icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/tsedey-icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/tsedey-icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

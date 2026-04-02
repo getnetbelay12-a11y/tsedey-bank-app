@@ -1,0 +1,33 @@
+{
+  "brand": {
+    "primary": "#024561",
+    "primaryDark": "#033954",
+    "secondary": "#4FA2AB",
+    "accent": "#DCA55A"
+  },
+  "surface": {
+    "default": "#F7FBFA",
+    "muted": "#EEF4F5",
+    "card": "#FFFFFF",
+    "border": "#D6E3E6"
+  },
+  "text": {
+    "primary": "#0F2F3F",
+    "secondary": "#5E7480",
+    "inverse": "#FFFFFF"
+  },
+  "state": {
+    "success": "#2F7A57",
+    "warning": "#B07A2A",
+    "danger": "#B23A3A",
+    "info": "#4FA2AB"
+  },
+  "chart": [
+    "#024561",
+    "#4FA2AB",
+    "#DCA55A",
+    "#8DA8B3",
+    "#2F7A57",
+    "#B23A3A"
+  ]
+}

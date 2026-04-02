@@ -1,0 +1,15 @@
+{
+  "name": "tsedey-bank-app",
+  "private": true,
+  "scripts": {
+    "local:doctor": "node run-local.js doctor",
+    "local:seed": "cd backend && npm run seed:demo",
+    "local:backend": "node run-local.js backend",
+    "local:web": "node run-local.js web",
+    "local:mobile": "node run-local.js mobile",
+    "local:reminder": "node run-local.js reminder",
+    "local:reminder:wait": "node run-local.js reminderWait",
+    "local:reminder:stack": "node run-local.js reminderStack",
+    "local:full-stack": "node run-local.js fullStack"
+  }
+}
