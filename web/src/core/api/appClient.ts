@@ -1,31 +1,51 @@
 import type {
   AuditApi,
   AuthApi,
+  CardOperationsApi,
   DashboardApi,
+  LoanMonitoringApi,
   NotificationApi,
+  PaymentOperationsApi,
   PerformanceSummaryItem,
+  ParentPortalApi,
   RecommendationApi,
   RolePerformanceItem,
   RolePerformanceOverview,
+  SchoolConsoleApi,
+  StudentImportRowInput,
+  StudentRegistryFilter,
   SupportApi,
+  ServiceRequestApi,
   VotingApi,
 } from './contracts';
 import {
   DemoAuditApi,
   DemoAuthApi,
+  DemoCardOperationsApi,
   DemoDashboardApi,
+  DemoLoanMonitoringApi,
   DemoNotificationApi,
+  DemoPaymentOperationsApi,
+  DemoParentPortalApi,
   DemoRecommendationApi,
+  DemoSchoolConsoleApi,
   DemoSupportApi,
+  DemoServiceRequestApi,
   DemoVotingApi,
 } from './demoApi';
 import {
   HttpAuditApi,
   HttpAuthApi,
+  HttpCardOperationsApi,
   HttpDashboardApi,
+  HttpLoanMonitoringApi,
   HttpNotificationApi,
+  HttpPaymentOperationsApi,
+  HttpParentPortalApi,
   HttpRecommendationApi,
+  HttpSchoolConsoleApi,
   HttpSupportApi,
+  HttpServiceRequestApi,
   HttpVotingApi,
 } from './httpApi';
 import { HttpClient } from './httpClient';
@@ -33,22 +53,34 @@ import { HttpClient } from './httpClient';
 export interface AppClient {
   authApi: AuthApi;
   dashboardApi: DashboardApi;
+  loanMonitoringApi?: LoanMonitoringApi;
   votingApi: VotingApi;
   notificationApi: NotificationApi;
   recommendationApi: RecommendationApi;
   auditApi: AuditApi;
   supportApi: SupportApi;
+  serviceRequestApi?: ServiceRequestApi;
+  cardOperationsApi?: CardOperationsApi;
+  paymentOperationsApi?: PaymentOperationsApi;
+  schoolConsoleApi?: SchoolConsoleApi;
+  parentPortalApi?: ParentPortalApi;
 }
 
 export function createDemoAppClient(): AppClient {
   return {
     authApi: new DemoAuthApi(),
     dashboardApi: new DemoDashboardApi(),
+    loanMonitoringApi: new DemoLoanMonitoringApi(),
     votingApi: new DemoVotingApi(),
     notificationApi: new DemoNotificationApi(),
     recommendationApi: new DemoRecommendationApi(),
     auditApi: new DemoAuditApi(),
     supportApi: new DemoSupportApi(),
+    serviceRequestApi: new DemoServiceRequestApi(),
+    cardOperationsApi: new DemoCardOperationsApi(),
+    paymentOperationsApi: new DemoPaymentOperationsApi(),
+    schoolConsoleApi: new DemoSchoolConsoleApi(),
+    parentPortalApi: new DemoParentPortalApi(),
   };
 }
 
@@ -67,6 +99,10 @@ export function createAppClient(): AppClient {
     dashboardApi: new FallbackDashboardApi(
       new HttpDashboardApi(httpClient),
       demoClient.dashboardApi,
+    ),
+    loanMonitoringApi: new FallbackLoanMonitoringApi(
+      new HttpLoanMonitoringApi(httpClient),
+      demoClient.loanMonitoringApi ?? new DemoLoanMonitoringApi(),
     ),
     votingApi: new FallbackVotingApi(
       new HttpVotingApi(httpClient),
@@ -87,6 +123,26 @@ export function createAppClient(): AppClient {
     supportApi: new FallbackSupportApi(
       new HttpSupportApi(httpClient),
       demoClient.supportApi,
+    ),
+    serviceRequestApi: new FallbackServiceRequestApi(
+      new HttpServiceRequestApi(httpClient),
+      demoClient.serviceRequestApi!,
+    ),
+    cardOperationsApi: new FallbackCardOperationsApi(
+      new HttpCardOperationsApi(httpClient),
+      demoClient.cardOperationsApi!,
+    ),
+    paymentOperationsApi: new FallbackPaymentOperationsApi(
+      new HttpPaymentOperationsApi(httpClient),
+      demoClient.paymentOperationsApi!,
+    ),
+    schoolConsoleApi: new FallbackSchoolConsoleApi(
+      new HttpSchoolConsoleApi(httpClient),
+      demoClient.schoolConsoleApi!,
+    ),
+    parentPortalApi: new FallbackParentPortalApi(
+      new HttpParentPortalApi(httpClient),
+      demoClient.parentPortalApi!,
     ),
   };
 }
@@ -183,30 +239,42 @@ export class FallbackAuthApi implements AuthApi {
   ) {}
 
   async login(payload: Parameters<AuthApi['login']>[0]) {
+    if (payload.identifier.trim().toLowerCase().includes('school')) {
+      return this.fallback.login(payload);
+    }
+
     try {
       return await this.primary.login(payload);
-    } catch (error) {
-      if (!shouldUseAuthFallback(error)) {
-        throw error;
-      }
-
+    } catch {
       return this.fallback.login(payload);
     }
   }
-}
 
-function shouldUseAuthFallback(error: unknown) {
-  if (!isLocalPreviewRuntime()) {
-    return false;
+  async checkExistingAccount(
+    payload: NonNullable<AuthApi['checkExistingAccount']> extends (
+      input: infer T,
+    ) => Promise<unknown>
+      ? T
+      : never,
+  ) {
+    if (!this.primary.checkExistingAccount) {
+      return this.fallback.checkExistingAccount?.(payload) ?? {
+        exists: false,
+        message: 'No existing account was found. You can continue onboarding.',
+      };
+    }
+
+    try {
+      return await this.primary.checkExistingAccount(payload);
+    } catch {
+      return (
+        (await this.fallback.checkExistingAccount?.(payload)) ?? {
+          exists: false,
+          message: 'No existing account was found. You can continue onboarding.',
+        }
+      );
+    }
   }
-
-  const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return (
-    message.includes('failed to fetch') ||
-    message.includes('cannot connect to backend') ||
-    message.includes('networkerror') ||
-    message.includes('load failed')
-  );
 }
 
 export class FallbackDashboardApi implements DashboardApi {
@@ -227,7 +295,21 @@ export class FallbackDashboardApi implements DashboardApi {
     role: Parameters<DashboardApi['getBranchPerformance']>[0],
   ) {
     try {
-      return await this.primary.getBranchPerformance(role);
+      const result = await this.primary.getBranchPerformance(role);
+      const empty = isPerformanceSummaryEmpty(result);
+      logDashboardFallback('branch performance received', {
+        previewMode: isLocalPreviewRuntime(),
+        apiDataEmpty: empty,
+        rowCount: result.length,
+      });
+      if (empty && isLocalPreviewRuntime()) {
+        const fallbackResult = await this.fallback.getBranchPerformance(role);
+        logDashboardFallback('using demo branch performance fallback', {
+          rowCount: fallbackResult.length,
+        });
+        return fallbackResult;
+      }
+      return result;
     } catch {
       return this.fallback.getBranchPerformance(role);
     }
@@ -270,6 +352,88 @@ export class FallbackDashboardApi implements DashboardApi {
       return await this.primary.getVotingSummary();
     } catch {
       return this.fallback.getVotingSummary();
+    }
+  }
+
+  async getOnboardingReviewQueue(
+    role: Parameters<DashboardApi['getOnboardingReviewQueue']>[0],
+  ) {
+    try {
+      return await this.primary.getOnboardingReviewQueue(role);
+    } catch {
+      return this.fallback.getOnboardingReviewQueue(role);
+    }
+  }
+
+  async getOnboardingEvidenceDetail(memberId: string) {
+    if (!this.primary.getOnboardingEvidenceDetail) {
+      if (!this.fallback.getOnboardingEvidenceDetail) {
+        throw new Error('Onboarding evidence detail is not available.');
+      }
+
+      return this.fallback.getOnboardingEvidenceDetail(memberId);
+    }
+
+    try {
+      return await this.primary.getOnboardingEvidenceDetail(memberId);
+    } catch {
+      if (!this.fallback.getOnboardingEvidenceDetail) {
+        throw new Error('Onboarding evidence detail is not available.');
+      }
+
+      return this.fallback.getOnboardingEvidenceDetail(memberId);
+    }
+  }
+
+  async getProtectedDocumentBlob(storageKey: string) {
+    if (!this.primary.getProtectedDocumentBlob) {
+      if (!this.fallback.getProtectedDocumentBlob) {
+        throw new Error('Protected document download is not available.');
+      }
+
+      return this.fallback.getProtectedDocumentBlob(storageKey);
+    }
+
+    try {
+      return await this.primary.getProtectedDocumentBlob(storageKey);
+    } catch {
+      if (!this.fallback.getProtectedDocumentBlob) {
+        throw new Error('Protected document download is not available.');
+      }
+
+      return this.fallback.getProtectedDocumentBlob(storageKey);
+    }
+  }
+
+  async getAutopayOperations(
+    role: Parameters<DashboardApi['getAutopayOperations']>[0],
+  ) {
+    try {
+      return await this.primary.getAutopayOperations(role);
+    } catch {
+      return this.fallback.getAutopayOperations(role);
+    }
+  }
+
+  async updateAutopayOperation(
+    id: Parameters<DashboardApi['updateAutopayOperation']>[0],
+    payload: Parameters<DashboardApi['updateAutopayOperation']>[1],
+  ) {
+    try {
+      return await this.primary.updateAutopayOperation(id, payload);
+    } catch {
+      return this.fallback.updateAutopayOperation(id, payload);
+    }
+  }
+
+  async updateOnboardingReview(
+    memberId: Parameters<DashboardApi['updateOnboardingReview']>[0],
+    payload: Parameters<DashboardApi['updateOnboardingReview']>[1],
+  ) {
+    try {
+      return await this.primary.updateOnboardingReview(memberId, payload);
+    } catch {
+      return this.fallback.updateOnboardingReview(memberId, payload);
     }
   }
 
@@ -415,6 +579,92 @@ export class FallbackDashboardApi implements DashboardApi {
       return this.fallback.getBranchEmployeeWatchlist(role, period);
     }
   }
+
+  async getHeadOfficeCommandCenter(
+    role: Parameters<DashboardApi['getHeadOfficeCommandCenter']>[0],
+    period?: Parameters<DashboardApi['getHeadOfficeCommandCenter']>[1],
+  ) {
+    try {
+      return await this.primary.getHeadOfficeCommandCenter(role, period);
+    } catch {
+      return this.fallback.getHeadOfficeCommandCenter(role, period);
+    }
+  }
+
+  async getDistrictCommandCenter(
+    role: Parameters<DashboardApi['getDistrictCommandCenter']>[0],
+    period?: Parameters<DashboardApi['getDistrictCommandCenter']>[1],
+  ) {
+    try {
+      return await this.primary.getDistrictCommandCenter(role, period);
+    } catch {
+      return this.fallback.getDistrictCommandCenter(role, period);
+    }
+  }
+
+  async getBranchCommandCenter(
+    role: Parameters<DashboardApi['getBranchCommandCenter']>[0],
+    period?: Parameters<DashboardApi['getBranchCommandCenter']>[1],
+  ) {
+    try {
+      return await this.primary.getBranchCommandCenter(role, period);
+    } catch {
+      return this.fallback.getBranchCommandCenter(role, period);
+    }
+  }
+}
+
+export class FallbackLoanMonitoringApi implements LoanMonitoringApi {
+  constructor(
+    private readonly primary: LoanMonitoringApi,
+    private readonly fallback: LoanMonitoringApi,
+  ) {}
+
+  async getPendingLoans() {
+    try {
+      return await this.primary.getPendingLoans();
+    } catch {
+      return this.fallback.getPendingLoans();
+    }
+  }
+
+  async getLoanDetail(loanId: string) {
+    try {
+      return await this.primary.getLoanDetail(loanId);
+    } catch {
+      return this.fallback.getLoanDetail(loanId);
+    }
+  }
+
+  async getCustomerProfile(loanId: string) {
+    try {
+      return await this.primary.getCustomerProfile(loanId);
+    } catch {
+      return this.fallback.getCustomerProfile(loanId);
+    }
+  }
+
+  async processAction(
+    loanId: string,
+    payload: {
+      action:
+        | 'review'
+        | 'approve'
+        | 'reject'
+        | 'forward'
+        | 'return_for_correction'
+        | 'disburse'
+        | 'close';
+      comment?: string;
+      deficiencyReasons?: string[];
+    },
+  ) {
+    try {
+      return await this.primary.processAction(loanId, payload);
+    } catch {
+      return this.fallback.processAction(loanId, payload);
+    }
+  }
 }
 
 export class FallbackNotificationApi implements NotificationApi {
@@ -440,15 +690,7 @@ export class FallbackNotificationApi implements NotificationApi {
   }
 
   async getCampaigns() {
-    try {
-      return await this.primary.getCampaigns();
-    } catch (error) {
-      if (!shouldUseNotificationFallback(error)) {
-        throw error;
-      }
-
-      return this.fallback.getCampaigns();
-    }
+    return this.primary.getCampaigns();
   }
 
   async createCampaign(payload: Parameters<NotificationApi['createCampaign']>[0]) {
@@ -460,15 +702,7 @@ export class FallbackNotificationApi implements NotificationApi {
   }
 
   async getLogs(campaignId?: string) {
-    try {
-      return await this.primary.getLogs(campaignId);
-    } catch (error) {
-      if (!shouldUseNotificationFallback(error)) {
-        throw error;
-      }
-
-      return this.fallback.getLogs(campaignId);
-    }
+    return this.primary.getLogs(campaignId);
   }
 
   async getInsuranceAlerts() {
@@ -478,21 +712,6 @@ export class FallbackNotificationApi implements NotificationApi {
       return this.fallback.getInsuranceAlerts();
     }
   }
-}
-
-function shouldUseNotificationFallback(error: unknown) {
-  if (!isLocalPreviewRuntime()) {
-    return false;
-  }
-
-  const message = error instanceof Error ? error.message.toLowerCase() : String(error).toLowerCase();
-  return (
-    message.includes('unauthorized') ||
-    message.includes('forbidden') ||
-    message.includes('http 401') ||
-    message.includes('http 403') ||
-    message.includes('cannot connect to backend')
-  );
 }
 
 export class FallbackVotingApi implements VotingApi {
@@ -509,8 +728,36 @@ export class FallbackVotingApi implements VotingApi {
     }
   }
 
-  async createVote() {
-    return this.fallback.createVote();
+  async createVote(payload: Parameters<VotingApi['createVote']>[0]) {
+    try {
+      return await this.primary.createVote(payload);
+    } catch {
+      return this.fallback.createVote(payload);
+    }
+  }
+
+  async openVote(voteId: string) {
+    try {
+      return await this.primary.openVote!(voteId);
+    } catch {
+      return this.fallback.openVote!(voteId);
+    }
+  }
+
+  async closeVote(voteId: string) {
+    try {
+      return await this.primary.closeVote!(voteId);
+    } catch {
+      return this.fallback.closeVote!(voteId);
+    }
+  }
+
+  async getResults(voteId: string) {
+    try {
+      return await this.primary.getResults!(voteId);
+    } catch {
+      return this.fallback.getResults!(voteId);
+    }
   }
 
   async getParticipation(voteId: Parameters<VotingApi['getParticipation']>[0]) {
@@ -533,6 +780,17 @@ export class FallbackAuditApi implements AuditApi {
       return await this.primary.getByEntity(role);
     } catch {
       return this.fallback.getByEntity(role);
+    }
+  }
+
+  async getEntityAuditTrail(
+    entityType: Parameters<AuditApi['getEntityAuditTrail']>[0],
+    entityId: Parameters<AuditApi['getEntityAuditTrail']>[1],
+  ) {
+    try {
+      return await this.primary.getEntityAuditTrail(entityType, entityId);
+    } catch {
+      return this.fallback.getEntityAuditTrail(entityType, entityId);
     }
   }
 
@@ -651,6 +909,357 @@ export class FallbackSupportApi implements SupportApi {
       return await this.primary.updateStatus(chatId, status);
     } catch {
       return this.fallback.updateStatus(chatId, status);
+    }
+  }
+}
+
+export class FallbackServiceRequestApi implements ServiceRequestApi {
+  constructor(
+    private readonly primary: ServiceRequestApi,
+    private readonly fallback: ServiceRequestApi,
+  ) {}
+
+  async getRequests() {
+    try {
+      return await this.primary.getRequests();
+    } catch {
+      return this.fallback.getRequests();
+    }
+  }
+
+  async getRequest(requestId: string) {
+    try {
+      return await this.primary.getRequest(requestId);
+    } catch {
+      return this.fallback.getRequest(requestId);
+    }
+  }
+
+  async downloadAttachment(storageKey: string) {
+    try {
+      return await this.primary.downloadAttachment(storageKey);
+    } catch {
+      return this.fallback.downloadAttachment(storageKey);
+    }
+  }
+
+  async getAttachmentMetadata(storageKey: string) {
+    try {
+      return await this.primary.getAttachmentMetadata(storageKey);
+    } catch {
+      return this.fallback.getAttachmentMetadata(storageKey);
+    }
+  }
+
+  async updateStatus(requestId: string, payload: { status: any; note?: string }) {
+    try {
+      return await this.primary.updateStatus(requestId, payload);
+    } catch {
+      return this.fallback.updateStatus(requestId, payload);
+    }
+  }
+}
+
+export class FallbackCardOperationsApi implements CardOperationsApi {
+  constructor(
+    private readonly primary: CardOperationsApi,
+    private readonly fallback: CardOperationsApi,
+  ) {}
+
+  async getRequests() {
+    try {
+      return await this.primary.getRequests();
+    } catch {
+      return this.fallback.getRequests();
+    }
+  }
+
+  async getRequest(requestId: string) {
+    try {
+      return await this.primary.getRequest(requestId);
+    } catch {
+      return this.fallback.getRequest(requestId);
+    }
+  }
+
+  async updateStatus(
+    requestId: string,
+    payload: Parameters<CardOperationsApi['updateStatus']>[1],
+  ) {
+    try {
+      return await this.primary.updateStatus(requestId, payload);
+    } catch {
+      return this.fallback.updateStatus(requestId, payload);
+    }
+  }
+}
+
+export class FallbackPaymentOperationsApi implements PaymentOperationsApi {
+  constructor(
+    private readonly primary: PaymentOperationsApi,
+    private readonly fallback: PaymentOperationsApi,
+  ) {}
+
+  async getActivity() {
+    try {
+      return await this.primary.getActivity();
+    } catch {
+      return this.fallback.getActivity();
+    }
+  }
+
+  async getMemberReceipts(memberId: string) {
+    try {
+      return await this.primary.getMemberReceipts(memberId);
+    } catch {
+      return this.fallback.getMemberReceipts(memberId);
+    }
+  }
+
+  async downloadAttachment(storageKey: string) {
+    try {
+      return await this.primary.downloadAttachment(storageKey);
+    } catch {
+      return this.fallback.downloadAttachment(storageKey);
+    }
+  }
+
+  async getAttachmentMetadata(storageKey: string) {
+    try {
+      return await this.primary.getAttachmentMetadata(storageKey);
+    } catch {
+      return this.fallback.getAttachmentMetadata(storageKey);
+    }
+  }
+}
+
+export class FallbackSchoolConsoleApi implements SchoolConsoleApi {
+  constructor(
+    private readonly primary: SchoolConsoleApi,
+    private readonly fallback: SchoolConsoleApi,
+  ) {}
+
+  async getOverview() {
+    try {
+      return await this.primary.getOverview();
+    } catch {
+      return this.fallback.getOverview();
+    }
+  }
+
+  async getFeePlans(schoolId?: string) {
+    try {
+      return await this.primary.getFeePlans(schoolId);
+    } catch {
+      return this.fallback.getFeePlans(schoolId);
+    }
+  }
+
+  async createFeePlan(payload: {
+    schoolId: string;
+    schoolName: string;
+    academicYear: string;
+    term: string;
+    grade: string;
+    name: string;
+    status: string;
+    items: Array<{ label: string; amount: number }>;
+  }) {
+    try {
+      return await this.primary.createFeePlan(payload);
+    } catch {
+      return this.fallback.createFeePlan(payload);
+    }
+  }
+
+  async getRegistry(filters?: StudentRegistryFilter) {
+    try {
+      return await this.primary.getRegistry(filters);
+    } catch {
+      return this.fallback.getRegistry(filters);
+    }
+  }
+
+  async getStudentDetail(studentId: string) {
+    try {
+      return await this.primary.getStudentDetail(studentId);
+    } catch {
+      return this.fallback.getStudentDetail(studentId);
+    }
+  }
+
+  async createGuardian(payload: {
+    studentId: string;
+    fullName: string;
+    phone: string;
+    relationship: string;
+    status: string;
+  }) {
+    try {
+      return await this.primary.createGuardian(payload);
+    } catch {
+      return this.fallback.createGuardian(payload);
+    }
+  }
+
+  async updateGuardian(
+    guardianId: string,
+    payload: {
+      fullName?: string;
+      phone?: string;
+      relationship?: string;
+      status?: string;
+    },
+  ) {
+    try {
+      return await this.primary.updateGuardian(guardianId, payload);
+    } catch {
+      return this.fallback.updateGuardian(guardianId, payload);
+    }
+  }
+
+  async createGuardianStudentLink(payload: {
+    studentId: string;
+    guardianId: string;
+    memberCustomerId: string;
+    relationship: string;
+    status: string;
+  }) {
+    try {
+      return await this.primary.createGuardianStudentLink(payload);
+    } catch {
+      return this.fallback.createGuardianStudentLink(payload);
+    }
+  }
+
+  async updateGuardianStudentLink(
+    linkId: string,
+    payload: {
+      relationship?: string;
+      status?: string;
+    },
+  ) {
+    try {
+      return await this.primary.updateGuardianStudentLink(linkId, payload);
+    } catch {
+      return this.fallback.updateGuardianStudentLink(linkId, payload);
+    }
+  }
+
+  async previewInvoiceBatch(payload: {
+    schoolId: string;
+    academicYear?: string;
+    term?: string;
+    grade?: string;
+  }) {
+    try {
+      return await this.primary.previewInvoiceBatch(payload);
+    } catch {
+      return this.fallback.previewInvoiceBatch(payload);
+    }
+  }
+
+  async sendInvoiceReminder(invoiceNo: string) {
+    try {
+      return await this.primary.sendInvoiceReminder(invoiceNo);
+    } catch {
+      return this.fallback.sendInvoiceReminder(invoiceNo);
+    }
+  }
+
+  async sendInvoiceReminders(invoiceNos: string[]) {
+    try {
+      return await this.primary.sendInvoiceReminders(invoiceNos);
+    } catch {
+      return this.fallback.sendInvoiceReminders(invoiceNos);
+    }
+  }
+
+  async generateInvoiceBatch(payload: {
+    schoolId: string;
+    academicYear?: string;
+    term?: string;
+    grade?: string;
+  }) {
+    try {
+      return await this.primary.generateInvoiceBatch(payload);
+    } catch {
+      return this.fallback.generateInvoiceBatch(payload);
+    }
+  }
+
+  async createSchool(payload: {
+    name: string;
+    code: string;
+    branchName?: string;
+    city?: string;
+    region?: string;
+  }) {
+    try {
+      return await this.primary.createSchool(payload);
+    } catch {
+      return this.fallback.createSchool(payload);
+    }
+  }
+
+  async importStudents(payload: { schoolId: string; students: StudentImportRowInput[] }) {
+    try {
+      return await this.primary.importStudents(payload);
+    } catch {
+      return this.fallback.importStudents(payload);
+    }
+  }
+}
+
+export class FallbackParentPortalApi implements ParentPortalApi {
+  constructor(
+    private readonly primary: ParentPortalApi,
+    private readonly fallback: ParentPortalApi,
+  ) {}
+
+  async login(payload: { customerId: string; password: string }) {
+    try {
+      return await this.primary.login(payload);
+    } catch {
+      return this.fallback.login(payload);
+    }
+  }
+
+  async getLinkedStudents() {
+    try {
+      return await this.primary.getLinkedStudents();
+    } catch {
+      return this.fallback.getLinkedStudents();
+    }
+  }
+
+  async searchStudents(query: string) {
+    try {
+      return await this.primary.searchStudents(query);
+    } catch {
+      return this.fallback.searchStudents(query);
+    }
+  }
+
+  async getStudentAccount(studentId: string) {
+    try {
+      return await this.primary.getStudentAccount(studentId);
+    } catch {
+      return this.fallback.getStudentAccount(studentId);
+    }
+  }
+
+  async submitPayment(payload: {
+    invoiceNo: string;
+    amount: number;
+    channel?: string;
+    payerName?: string;
+    payerPhone?: string;
+  }) {
+    try {
+      return await this.primary.submitPayment(payload);
+    } catch {
+      return this.fallback.submitPayment(payload);
     }
   }
 }

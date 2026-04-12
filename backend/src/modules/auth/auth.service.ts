@@ -27,6 +27,7 @@ import { AuditService } from '../audit/audit.service';
 import { AuthenticatedUser, AuthPrincipal } from './interfaces';
 import {
   CheckExistingAccountDto,
+  LookupOnboardingStatusDto,
   MemberLoginDto,
   RefreshTokenDto,
   RecoveryOptionsDto,
@@ -58,8 +59,15 @@ import { IdentityVerificationService } from '../identity-verification/identity-v
 import { NotificationsService } from '../notifications/notifications.service';
 import { EmailNotificationProvider } from '../notifications/providers/email-notification.provider';
 import { SmsNotificationProvider } from '../notifications/providers/sms-notification.provider';
+import { buildRegistrationCompletedNotification } from '../notifications/banking-notification-builders';
+import { Staff, StaffDocument } from '../staff/schemas/staff.schema';
+import { deriveStaffPermissions } from '../staff/staff-permissions';
 import { AuthSession, AuthSessionDocument } from './schemas/auth-session.schema';
 import { Device, DeviceDocument } from './schemas/device.schema';
+import {
+  OnboardingEvidence,
+  OnboardingEvidenceDocument,
+} from './schemas/onboarding-evidence.schema';
 
 @Injectable()
 export class AuthService implements OnModuleInit {
@@ -74,6 +82,8 @@ export class AuthService implements OnModuleInit {
     private readonly staffAuthRepository: StaffAuthRepository,
     @InjectModel(Member.name)
     private readonly memberModel: Model<MemberDocument>,
+    @InjectModel(Staff.name)
+    private readonly staffModel: Model<StaffDocument>,
     @InjectModel(Branch.name)
     private readonly branchModel: Model<BranchDocument>,
     @InjectModel(District.name)
@@ -82,6 +92,8 @@ export class AuthService implements OnModuleInit {
     private readonly authSessionModel: Model<AuthSessionDocument>,
     @InjectModel(Device.name)
     private readonly deviceModel: Model<DeviceDocument>,
+    @InjectModel(OnboardingEvidence.name)
+    private readonly onboardingEvidenceModel: Model<OnboardingEvidenceDocument>,
     private readonly memberProfilesService: MemberProfilesService,
     private readonly identityVerificationService: IdentityVerificationService,
     private readonly notificationsService: NotificationsService,
@@ -96,6 +108,7 @@ export class AuthService implements OnModuleInit {
     }
 
     await this.ensureDemoMemberAccount();
+    await this.ensureDemoStaffAccounts();
   }
 
   async checkExistingAccount(
@@ -139,6 +152,9 @@ export class AuthService implements OnModuleInit {
           exists: true,
           matchType: check.matchType,
           message: check.message,
+          customerId:
+            (existing as { customerId?: string; memberNumber?: string }).customerId ??
+            (existing as { customerId?: string; memberNumber?: string }).memberNumber,
         };
       }
     }
@@ -146,6 +162,51 @@ export class AuthService implements OnModuleInit {
     return {
       exists: false,
       message: 'No existing account was found. You can continue onboarding.',
+    };
+  }
+
+  async getOnboardingStatus(dto: LookupOnboardingStatusDto) {
+    const normalizedPhone = this.resolveRequiredPhoneNumber({
+      phoneNumber: dto.phoneNumber,
+    });
+    const member = await this.memberModel.findOne({
+      customerId: dto.customerId.trim(),
+      phone: normalizedPhone,
+    });
+
+    if (!member) {
+      throw new NotFoundException(
+        'Onboarding status was not found for the provided details.',
+      );
+    }
+
+    const profile = await this.memberProfilesService.findByMemberId(
+      member._id.toString(),
+    );
+    const onboardingReviewStatus = profile?.onboardingReviewStatus ?? 'submitted';
+    const identityVerificationStatus =
+      profile?.identityVerificationStatus ?? 'not_started';
+
+    return {
+      customerId: member.customerId,
+      phoneNumber: member.phone,
+      branchName: member.preferredBranchName,
+      onboardingReviewStatus,
+      membershipStatus: profile?.membershipStatus ?? 'pending_verification',
+      identityVerificationStatus,
+      reviewNote: profile?.onboardingReviewNote,
+      requiredAction: this.resolveOnboardingRequiredAction(
+        onboardingReviewStatus,
+        identityVerificationStatus,
+      ),
+      statusMessage: this.resolveOnboardingStatusMessage(
+        onboardingReviewStatus,
+        profile?.onboardingReviewNote,
+      ),
+      lastUpdatedAt:
+        profile?.onboardingLastReviewedAt?.toISOString() ??
+        profile?.updatedAt?.toISOString() ??
+        (member as { updatedAt?: Date }).updatedAt?.toISOString(),
     };
   }
 
@@ -217,7 +278,9 @@ export class AuthService implements OnModuleInit {
       passwordHash: this.hashSecret(normalizedDto.password),
       pinHash: this.hashSecret(pinSource),
       kycStatus: demoMode
-        ? 'demo_approved'
+        ? normalizedDto.faydaQrData != null || normalizedDto.faydaFin != null
+          ? 'pending_review'
+          : 'not_started'
         : normalizedDto.faydaQrData != null || normalizedDto.faydaFin != null
           ? 'pending'
           : 'not_started',
@@ -241,12 +304,17 @@ export class AuthService implements OnModuleInit {
           consentAccepted: normalizedDto.consentAccepted,
           membershipStatus: demoMode ? 'pending_review' : 'pending_verification',
           identityVerificationStatus: demoMode
-            ? 'demo_approved'
+            ? normalizedDto.faydaQrData
+              ? 'qr_uploaded'
+              : normalizedDto.faydaFin
+                ? 'pending_review'
+                : 'not_started'
             : normalizedDto.faydaQrData
               ? 'qr_uploaded'
               : normalizedDto.faydaFin
                 ? 'fin_submitted'
                 : 'not_started',
+          onboardingReviewStatus: 'submitted',
         });
       },
     );
@@ -303,18 +371,53 @@ export class AuthService implements OnModuleInit {
 
     await this.runRegistrationSideEffect(
       demoMode,
+      'onboarding evidence persistence',
+      normalizedDto.phoneNumber,
+      async () => {
+        await this.onboardingEvidenceModel.findOneAndUpdate(
+          { memberId: member._id },
+          {
+            $set: {
+              phoneNumber: normalizedDto.phoneNumber,
+              faydaFrontImage: normalizedDto.faydaFrontImage,
+              faydaBackImage: normalizedDto.faydaBackImage,
+              selfieImage: this.extractSelfieStorageKey(normalizedDto.faydaQrData),
+              extractedFaydaData: normalizedDto.extractedFaydaData
+                ? {
+                    ...normalizedDto.extractedFaydaData,
+                    reviewRequiredFields:
+                      normalizedDto.extractedFaydaData.reviewRequiredFields ?? [],
+                    dateOfBirthCandidates:
+                      normalizedDto.extractedFaydaData.dateOfBirthCandidates ?? [],
+                    expiryDateCandidates:
+                      normalizedDto.extractedFaydaData.expiryDateCandidates ?? [],
+                  }
+                : undefined,
+            },
+          },
+          { new: true, upsert: true, setDefaultsOnInsert: true },
+        );
+      },
+    );
+
+    await this.runRegistrationSideEffect(
+      demoMode,
       'registration notification',
       normalizedDto.phoneNumber,
       async () => {
+        const notification = buildRegistrationCompletedNotification(demoMode);
         await this.notificationsService.createNotification({
           userType: 'member',
           userId: member._id.toString(),
           userRole: UserRole.MEMBER,
-          type: NotificationType.SYSTEM,
-          title: 'Registration Completed',
-          message: demoMode
-            ? 'Your seeded account has been created. Verification is bypassed in local seeded mode.'
-            : 'Your account has been created. Fayda verification is pending and the submission may require manual review.',
+          type: notification.type,
+          title: notification.title,
+          message: notification.message,
+          entityType: 'kyc',
+          entityId: member._id.toString(),
+          actionLabel: 'Review KYC',
+          priority: demoMode ? 'low' : 'normal',
+          deepLink: '/fayda-verification',
         });
       },
     );
@@ -324,7 +427,7 @@ export class AuthService implements OnModuleInit {
       'registration audit log',
       normalizedDto.phoneNumber,
       async () => {
-        await this.auditService.log({
+        await this.auditService.logActorAction({
           actorId: member._id.toString(),
           actorRole: UserRole.MEMBER,
           actionType: 'member_registration_completed',
@@ -348,10 +451,21 @@ export class AuthService implements OnModuleInit {
     return {
       customerId: identifiers.customerId,
       memberId: identifiers.memberId,
-      message: demoMode
-        ? 'Seeded registration completed successfully. Verification checks were bypassed.'
-        : 'Registration submitted successfully. Fayda verification is pending review.',
+      message:
+        'Registration submitted successfully. Fayda verification is pending review.',
     };
+  }
+
+  private extractSelfieStorageKey(faydaQrData?: string) {
+    if (!faydaQrData) {
+      return undefined;
+    }
+
+    const selfieSegment = faydaQrData
+      .split('|')
+      .find((segment) => segment.startsWith('selfie:'));
+
+    return selfieSegment?.slice('selfie:'.length) || undefined;
   }
 
   async loginMember(dto: MemberLoginDto): Promise<LoginResult> {
@@ -553,6 +667,8 @@ export class AuthService implements OnModuleInit {
         profile?.identityVerificationStatus ?? 'not_started',
       featureFlags: {
         voting: principal.memberType === MemberType.SHAREHOLDER,
+        announcements: principal.memberType === MemberType.SHAREHOLDER,
+        dividends: principal.memberType === MemberType.SHAREHOLDER,
         schoolPayment: true,
         loans: true,
         savings: true,
@@ -762,11 +878,17 @@ export class AuthService implements OnModuleInit {
     return this.buildTokens({
       id: currentUser.sub,
       role: currentUser.role,
+      identifier: currentUser.identifier,
+      email: currentUser.email,
       memberType: currentUser.memberType,
+      fullName: currentUser.fullName,
       passwordHash: 'validated-refresh-token',
       phone: currentUser.phone,
       branchId: currentUser.branchId,
+      branchName: currentUser.branchName,
       districtId: currentUser.districtId,
+      districtName: currentUser.districtName,
+      permissions: currentUser.permissions,
     });
   }
 
@@ -816,20 +938,42 @@ export class AuthService implements OnModuleInit {
       ? await this.memberProfilesService.findByMemberId(principal.id)
       : null;
 
+    if (requireMemberRole) {
+      await this.notificationsService.createNotification({
+        userType: 'member',
+        userId: principal.id,
+        userRole: principal.role,
+        type: NotificationType.LOGIN_DETECTED,
+        title: 'Login Detected',
+        message: 'A new login to your Tsedey Bank mobile profile was detected.',
+        entityType: 'security',
+        actionLabel: 'Review activity',
+        priority: 'normal',
+        deepLink: '/profile/security',
+      });
+    }
+
     return {
       ...tokens,
       user: {
         id: principal.id,
         role: principal.role,
+        identifier: principal.identifier,
+        email: principal.email,
         customerId: principal.customerId ?? principal.memberNumber,
         memberType: principal.memberType,
         fullName: principal.fullName,
         memberNumber: principal.memberNumber,
         staffNumber: principal.staffNumber,
+        schoolId: principal.schoolId,
+        schoolName: principal.schoolName,
         branchId: principal.branchId,
         districtId: principal.districtId,
         branchName: principal.branchName,
         districtName: principal.districtName,
+        permissions:
+          principal.permissions ??
+          (principal.staffNumber ? deriveStaffPermissions(principal.role) : undefined),
         phone: principal.phone,
         membershipStatus: profile?.membershipStatus,
         identityVerificationStatus: profile?.identityVerificationStatus,
@@ -848,6 +992,8 @@ export class AuthService implements OnModuleInit {
 
     return {
       voting: principal.memberType === MemberType.SHAREHOLDER,
+      announcements: principal.memberType === MemberType.SHAREHOLDER,
+      dividends: principal.memberType === MemberType.SHAREHOLDER,
       schoolPayment: true,
       loans: true,
       savings: true,
@@ -866,7 +1012,11 @@ export class AuthService implements OnModuleInit {
     const payload: AuthenticatedUser = {
       sub: principal.id,
       role: principal.role,
+      customerId: principal.customerId,
+      identifier: principal.identifier,
+      email: principal.email,
       memberType: principal.memberType,
+      fullName: principal.fullName,
       phone: principal.phone,
       memberId:
         principal.role === UserRole.MEMBER ||
@@ -878,8 +1028,15 @@ export class AuthService implements OnModuleInit {
         principal.role === UserRole.SHAREHOLDER_MEMBER
           ? undefined
           : principal.id,
+      schoolId: principal.schoolId,
+      schoolName: principal.schoolName,
       branchId: principal.branchId,
+      branchName: principal.branchName,
       districtId: principal.districtId,
+      districtName: principal.districtName,
+      permissions:
+        principal.permissions ??
+        (principal.staffNumber ? deriveStaffPermissions(principal.role) : undefined),
     };
 
     const [accessToken, refreshToken] = await Promise.all([
@@ -1006,6 +1163,16 @@ export class AuthService implements OnModuleInit {
   }
 
   private validateRegistrationInput(dto: RegisterMemberDto, demoMode: boolean) {
+    if (!dto.faydaFin && !dto.faydaQrData) {
+      throw new BadRequestException(
+        'Fayda FIN or Fayda QR data is required for secure onboarding.',
+      );
+    }
+
+    if (dto.faydaFin && !/^\d{12}$/.test(dto.faydaFin)) {
+      throw new BadRequestException('Fayda FIN must be exactly 12 digits.');
+    }
+
     if (!demoMode) {
       if (!dto.dateOfBirth || Number.isNaN(new Date(dto.dateOfBirth).getTime())) {
         throw new BadRequestException('Date of birth is required.');
@@ -1139,40 +1306,39 @@ export class AuthService implements OnModuleInit {
       return;
     }
 
-    const demoMember = await this.memberModel.findOneAndUpdate(
-      {
-        $or: [
-          { phone: demoPhone },
-          { customerId: 'TSEDEY-100001' },
-          { memberNumber: 'TSEDEY-100001' },
-        ],
-      },
-      {
-        $set: {
-          customerId: 'TSEDEY-100001',
-          memberNumber: 'TSEDEY-100001',
-          memberType: MemberType.MEMBER,
-          role: UserRole.MEMBER,
-          fullName: 'Selamawit Molla',
-          firstName: 'Selamawit',
-          lastName: 'Molla',
-          phone: demoPhone,
-          preferredBranchName: branch.name,
-          branchId: branch._id,
-          districtId: branch.districtId,
-          shareBalance: 0,
-          passwordHash: this.hashSecret('1234'),
-          pinHash: this.hashSecret('1234'),
-          kycStatus: 'demo_approved',
-          isActive: true,
-        },
-      },
-      {
-        new: true,
-        upsert: true,
-        setDefaultsOnInsert: true,
-      },
-    );
+    const existingDemoMember = await this.memberModel.findOne({
+      $or: [
+        { phone: demoPhone },
+        { customerId: 'TSEDEY-100001' },
+        { memberNumber: 'TSEDEY-100001' },
+      ],
+    });
+
+    if (existingDemoMember) {
+      this.logger.log(
+        `Demo bootstrap found existing seeded member customerId=${existingDemoMember.customerId} phone=${existingDemoMember.phone}; skipping destructive overwrite.`,
+      );
+      return;
+    }
+
+    const demoMember = await this.memberModel.create({
+      customerId: 'TSEDEY-100001',
+      memberNumber: 'TSEDEY-100001',
+      memberType: MemberType.MEMBER,
+      role: UserRole.MEMBER,
+      fullName: 'Selamawit Molla',
+      firstName: 'Selamawit',
+      lastName: 'Molla',
+      phone: demoPhone,
+      preferredBranchName: branch.name,
+      branchId: branch._id,
+      districtId: branch.districtId,
+      shareBalance: 0,
+      passwordHash: this.hashSecret('demo-pass'),
+      pinHash: this.hashSecret('1234'),
+      kycStatus: 'demo_approved',
+      isActive: true,
+    });
 
     await this.memberProfilesService.updateStatuses(demoMember._id.toString(), {
       membershipStatus: 'active_demo',
@@ -1196,6 +1362,98 @@ export class AuthService implements OnModuleInit {
 
     this.logger.log(
       `Ensured seeded member account customerId=TSEDEY-100001 memberNumber=TSEDEY-100001 phone=${demoPhone}`,
+    );
+  }
+
+  private async ensureDemoStaffAccounts() {
+    const branch = await this.resolveOrCreateDemoBranch();
+    if (!branch) {
+      this.logger.warn('Unable to ensure seeded staff accounts because no branch is available.');
+      return;
+    }
+
+    const districtId =
+      typeof branch.districtId === 'object' && branch.districtId != null
+        ? branch.districtId
+        : new Types.ObjectId(branch.districtId);
+
+    const seededStaff = [
+      {
+        staffNumber: 'STF-2001',
+        fullName: 'Lulit Mekonnen',
+        identifier: 'admin.head-office@tsedeybank.com',
+        phone: '0911001001',
+        email: 'admin.head-office@tsedeybank.com',
+        role: UserRole.ADMIN,
+      },
+      {
+        staffNumber: 'STF-2007',
+        fullName: 'Aster Mengistu',
+        identifier: 'manager.head-office@tsedeybank.com',
+        phone: '0911001007',
+        email: 'manager.head-office@tsedeybank.com',
+        role: UserRole.HEAD_OFFICE_MANAGER,
+      },
+      {
+        staffNumber: 'STF-2004',
+        fullName: 'Mulugeta Tadesse',
+        identifier: 'manager.north-district@tsedeybank.com',
+        phone: '0911001002',
+        email: 'manager.north-district@tsedeybank.com',
+        role: UserRole.DISTRICT_MANAGER,
+        districtId,
+      },
+      {
+        staffNumber: 'STF-2005',
+        fullName: 'Hana Worku',
+        identifier: 'manager.bahirdar-branch@tsedeybank.com',
+        phone: '0911001003',
+        email: 'manager.bahirdar-branch@tsedeybank.com',
+        role: UserRole.BRANCH_MANAGER,
+        branchId: branch._id,
+        districtId,
+      },
+      {
+        staffNumber: 'STF-2006',
+        fullName: 'Rahel Desta',
+        identifier: 'agent.support@tsedeybank.com',
+        phone: '0911001006',
+        email: 'agent.support@tsedeybank.com',
+        role: UserRole.SUPPORT_AGENT,
+        branchId: branch._id,
+        districtId,
+      },
+    ] as const;
+
+    for (const staff of seededStaff) {
+      const existingStaff = await this.staffModel
+        .findOne({
+          $or: [
+            { identifier: staff.identifier },
+            { staffNumber: staff.staffNumber },
+          ],
+        })
+        .select('_id')
+        .lean();
+
+      await this.staffModel.updateOne(
+        existingStaff
+          ? { _id: existingStaff._id }
+          : { identifier: staff.identifier },
+        {
+          $set: {
+            ...staff,
+            permissions: deriveStaffPermissions(staff.role),
+            passwordHash: this.hashSecret('demo-pass'),
+            isActive: true,
+          },
+        },
+        existingStaff ? undefined : { upsert: true },
+      );
+    }
+
+    this.logger.log(
+      `Ensured seeded staff accounts identifiers=${seededStaff.map((staff) => staff.identifier).join(',')}`,
     );
   }
 
@@ -1236,6 +1494,46 @@ export class AuthService implements OnModuleInit {
     }
 
     return phoneNumber;
+  }
+
+  private resolveOnboardingRequiredAction(
+    onboardingReviewStatus: string,
+    identityVerificationStatus: string,
+  ) {
+    if (onboardingReviewStatus === 'approved') {
+      return 'You can now continue with verified-member services and login.';
+    }
+    if (onboardingReviewStatus === 'needs_action') {
+      return 'Review the correction request and resubmit the missing or unclear onboarding evidence.';
+    }
+    if (identityVerificationStatus === 'qr_uploaded') {
+      return 'Bank staff are validating your Fayda QR evidence and selfie submission.';
+    }
+    if (identityVerificationStatus === 'fin_submitted') {
+      return 'Bank staff are validating your Fayda FIN record and selfie submission.';
+    }
+    return 'Your onboarding package is waiting for branch and KYC review.';
+  }
+
+  private resolveOnboardingStatusMessage(
+    onboardingReviewStatus: string,
+    onboardingReviewNote?: string,
+  ) {
+    if (onboardingReviewNote && onboardingReviewNote.trim().length > 0) {
+      return onboardingReviewNote.trim();
+    }
+
+    switch (onboardingReviewStatus) {
+      case 'approved':
+        return 'Your onboarding package has been approved.';
+      case 'review_in_progress':
+        return 'Your onboarding package is currently under active staff review.';
+      case 'needs_action':
+        return 'Your onboarding package needs an update before approval can continue.';
+      case 'submitted':
+      default:
+        return 'Your onboarding package has been submitted and is waiting for review.';
+    }
   }
 
   private generateOtpCode() {
