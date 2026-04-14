@@ -15,12 +15,20 @@ import {
   NotificationCategory,
   NotificationChannel,
   NotificationLogStatus,
+  NotificationStatus,
+  NotificationTemplateType,
+  NotificationType,
   UserRole,
 } from '../../common/enums';
 import { AuthenticatedUser } from '../auth/interfaces';
 import { Member, MemberDocument } from '../members/schemas/member.schema';
+import {
+  AutopaySetting,
+  AutopaySettingDocument,
+} from '../service-placeholders/schemas/autopay-setting.schema';
 import { NotificationDeliveryService } from './notification-delivery.service';
 import { NotificationTemplateService } from './notification-template.service';
+import { NOTIFICATION_TEMPLATE_DEFINITIONS } from './notification-template.registry';
 import { TemplateRendererService } from './template-renderer.service';
 import { CreateNotificationCampaignDto } from './dto';
 import {
@@ -28,6 +36,7 @@ import {
   NotificationCampaignDocument,
 } from './schemas/notification-campaign.schema';
 import { NotificationLog, NotificationLogDocument } from './schemas/notification-log.schema';
+import { NotificationsService } from './notifications.service';
 
 type CampaignSendChannelSummary = {
   sent: number;
@@ -64,6 +73,7 @@ export class NotificationCampaignService {
   private readonly testEmailRecipient: string;
   private readonly forceTestEmailRecipient: string;
   private readonly forceTestTelegramChatId: string;
+  private readonly forceTestPushCustomerId: string;
   private readonly demoMode: boolean;
   private readonly nodeEnv: string;
 
@@ -74,10 +84,13 @@ export class NotificationCampaignService {
     private readonly notificationLogModel: Model<NotificationLogDocument>,
     @InjectModel(Member.name)
     private readonly memberModel: Model<MemberDocument>,
+    @InjectModel(AutopaySetting.name)
+    private readonly autopaySettingModel: Model<AutopaySettingDocument>,
     private readonly configService: ConfigService,
     private readonly notificationTemplateService: NotificationTemplateService,
     private readonly notificationDeliveryService: NotificationDeliveryService,
     private readonly templateRendererService: TemplateRendererService,
+    private readonly notificationsService: NotificationsService,
   ) {
     this.testEmailRecipient =
       this.configService.get<string>('notifications.email.testRecipient') ??
@@ -92,6 +105,8 @@ export class NotificationCampaignService {
       this.configService.get<string>('notifications.telegram.forceTestChatId') ??
       process.env.TELEGRAM_FORCE_TEST_CHAT_ID ??
       '';
+    this.forceTestPushCustomerId =
+      process.env.PUSH_FORCE_TEST_CUSTOMER_ID?.trim() || 'TSEDEY-100001';
     this.demoMode = this.configService.get<boolean>('app.demoMode') === true;
     this.nodeEnv =
       this.configService.get<string>('app.nodeEnv') ??
@@ -113,6 +128,7 @@ export class NotificationCampaignService {
     dto: CreateNotificationCampaignDto,
   ) {
     this.ensureManagerAccess(currentUser);
+    const channels = this.normalizeChannels(dto.channels);
 
     const template = await this.notificationTemplateService.getTemplateByType(
       dto.templateType,
@@ -122,15 +138,23 @@ export class NotificationCampaignService {
     return this.notificationCampaignModel.create({
       category: dto.category,
       templateType: dto.templateType,
-      channels: dto.channels,
+      channels,
       targetType: dto.targetType,
       targetIds: targets.map((member) => member._id),
       filters: {
         ...(dto.filters ?? {}),
         ...this.buildCampaignFilters(dto),
       },
-      messageSubject: this.resolveCampaignText(dto.messageSubject, template.subject),
-      messageBody: this.resolveCampaignText(dto.messageBody, template.messageBody),
+      messageSubject: this.resolveCampaignSubject(
+        dto.templateType,
+        dto.messageSubject,
+        template.subject,
+      ),
+      messageBody: this.resolveCampaignMessageBody(
+        dto.templateType,
+        dto.messageBody,
+        template.messageBody,
+      ),
       status: dto.scheduledAt
         ? NotificationCampaignStatus.SCHEDULED
         : NotificationCampaignStatus.DRAFT,
@@ -197,9 +221,37 @@ export class NotificationCampaignService {
         `campaign=${campaign._id.toString()} telegramForceTestChatId=active`,
       );
     }
+    let forcedEmailAlreadySent = false;
 
     for (const member of members) {
       for (const channel of campaign.channels) {
+        if (
+          channel === NotificationChannel.EMAIL &&
+          forcedTestRecipient &&
+          forcedEmailAlreadySent
+        ) {
+          channelSummary[channel].skipped += 1;
+          this.recordRecipientResult(recipientResults, member, channel, {
+            status: 'skipped',
+            recipient: forcedTestRecipient,
+            errorMessage:
+              'Forced local demo email recipient already received this campaign.',
+          });
+          logs.push({
+            campaignId: campaign._id,
+            memberId: member._id,
+            category: campaign.category,
+            channel,
+            recipient: forcedTestRecipient,
+            status: NotificationLogStatus.SENT,
+            messageSubject: campaign.messageSubject,
+            messageBody: campaign.messageBody,
+            errorMessage:
+              'Skipped duplicate forced local demo email delivery.',
+          });
+          continue;
+        }
+
         const recipient = this.resolveRecipient(
           member,
           channel,
@@ -235,6 +287,9 @@ export class NotificationCampaignService {
 
         try {
           const rendered = this.renderCampaignContent(campaign, member);
+          const storeSpecificMobileRecord =
+            this.shouldStoreSpecificMobileRecord(campaign.templateType, channel);
+          const pushMetadata = await this.resolvePushMetadata(campaign, member);
           const result = await this.notificationDeliveryService.deliver({
             channel,
             recipient,
@@ -246,8 +301,20 @@ export class NotificationCampaignService {
               channel === NotificationChannel.EMAIL ? rendered.emailHtml : undefined,
             attachments:
               channel === NotificationChannel.EMAIL ? rendered.emailAttachments : undefined,
+            actionLabel: pushMetadata.actionLabel,
+            deepLink: pushMetadata.deepLink,
+            dataPayload: pushMetadata.dataPayload,
             userRole: member.role,
+            createInAppRecord: !storeSpecificMobileRecord,
           });
+
+          if (storeSpecificMobileRecord) {
+            await this.storeSpecificMobileNotification({
+              campaign,
+              member,
+              result,
+            });
+          }
 
           logs.push({
             campaignId: campaign._id,
@@ -271,6 +338,9 @@ export class NotificationCampaignService {
             providerMessageId: result.providerMessageId,
             errorMessage: result.errorMessage,
           });
+          if (channel === NotificationChannel.EMAIL && forcedTestRecipient) {
+            forcedEmailAlreadySent = true;
+          }
 
           this.logger.log(
             `campaign=${campaign._id.toString()} template=${campaign.templateType} channel=${channel} recipient=${recipient} status=${result.status}`,
@@ -310,19 +380,9 @@ export class NotificationCampaignService {
       await this.notificationLogModel.insertMany(logs);
     }
 
-    const totalFailures = Object.values(channelSummary).reduce(
-      (sum, stats) => sum + stats.failed,
-      0,
-    );
-    const totalSuccessfulDeliveries = Object.values(channelSummary).reduce(
-      (sum, stats) => sum + stats.sent + stats.delivered,
-      0,
-    );
-
-    campaign.status =
-      totalFailures > 0 && totalSuccessfulDeliveries === 0
-        ? NotificationCampaignStatus.FAILED
-        : NotificationCampaignStatus.COMPLETED;
+    campaign.status = logs.some((log) => log.status === NotificationLogStatus.FAILED)
+      ? NotificationCampaignStatus.FAILED
+      : NotificationCampaignStatus.COMPLETED;
     campaign.sentAt = new Date();
     await campaign.save();
 
@@ -330,7 +390,7 @@ export class NotificationCampaignService {
       `campaign=${campaign._id.toString()} completed status=${campaign.status} logs=${logs.length}`,
     );
 
-    if (totalFailures > 0 && totalSuccessfulDeliveries === 0) {
+    if (logs.length > 0 && logs.every((log) => log.status === NotificationLogStatus.FAILED)) {
       throw new ServiceUnavailableException(
         logs.find((log) => log.errorMessage)?.errorMessage ??
           'Notification delivery failed for all selected channels.',
@@ -368,6 +428,66 @@ export class NotificationCampaignService {
     }
 
     return '';
+  }
+
+  private resolveCampaignSubject(
+    templateType: string,
+    preferredValue: string | undefined,
+    fallbackValue: string | undefined,
+  ) {
+    return this.resolveTemplateScopedCampaignText({
+      templateType,
+      preferredValue,
+      fallbackValue,
+      definitionValueKey: 'subject',
+      fieldLabel: 'subject',
+    });
+  }
+
+  private resolveCampaignMessageBody(
+    templateType: string,
+    preferredValue: string | undefined,
+    fallbackValue: string | undefined,
+  ) {
+    return this.resolveTemplateScopedCampaignText({
+      templateType,
+      preferredValue,
+      fallbackValue,
+      definitionValueKey: 'messageBody',
+      fieldLabel: 'messageBody',
+    });
+  }
+
+  private resolveTemplateScopedCampaignText(input: {
+    templateType: string;
+    preferredValue: string | undefined;
+    fallbackValue: string | undefined;
+    definitionValueKey: 'subject' | 'messageBody';
+    fieldLabel: 'subject' | 'messageBody';
+  }) {
+    const normalizedPreferred = input.preferredValue?.trim();
+    if (!normalizedPreferred) {
+      return this.resolveCampaignText(undefined, input.fallbackValue);
+    }
+
+    const conflictingDefinition = NOTIFICATION_TEMPLATE_DEFINITIONS.find((definition) => {
+      const definitionValue = definition[input.definitionValueKey]?.trim();
+      return (
+        definitionValue &&
+        definitionValue === normalizedPreferred &&
+        definition.templateType !== input.templateType
+      );
+    });
+
+    if (!conflictingDefinition) {
+      return normalizedPreferred;
+    }
+
+    this.logger.warn(
+      `campaign template=${input.templateType} received stale ${input.fieldLabel} from template=${conflictingDefinition.templateType}; using scoped default instead`,
+    );
+
+    return this.resolveCampaignText(undefined, input.fallbackValue);
   }
 
   async listLogs(currentUser: AuthenticatedUser, campaignId?: string) {
@@ -425,12 +545,16 @@ export class NotificationCampaignService {
     }
 
     const members = await this.memberModel.find(filter);
+    const membersWithLocalPushTarget = await this.appendForcedDemoPushTarget(
+      members,
+      dto.channels,
+    );
 
-    if (members.length === 0) {
+    if (membersWithLocalPushTarget.length === 0) {
       throw new NotFoundException('No target customers matched this campaign.');
     }
 
-    return this.shouldLimitToSingleEmailTarget(dto) ? members.slice(0, 1) : members;
+    return membersWithLocalPushTarget;
   }
 
   private resolveRecipient(
@@ -440,6 +564,8 @@ export class NotificationCampaignService {
     demoRecipientEmail?: string,
   ) {
     switch (channel) {
+      case NotificationChannel.MOBILE_PUSH:
+        return member._id.toString();
       case NotificationChannel.EMAIL:
         return demoRecipientEmail || member.email || this.testEmailRecipient;
       case NotificationChannel.SMS:
@@ -475,11 +601,134 @@ export class NotificationCampaignService {
     return emailRecipient ? { demoRecipientEmail: emailRecipient } : {};
   }
 
-  private shouldLimitToSingleEmailTarget(dto: CreateNotificationCampaignDto) {
+  private async appendForcedDemoPushTarget(
+    members: MemberDocument[],
+    channels: NotificationChannel[],
+  ) {
+    if (!this.isLocalDemoDeliveryMode()) {
+      return members;
+    }
+
+    if (
+      !this.normalizeChannels(channels).some((channel) =>
+        [NotificationChannel.MOBILE_PUSH, NotificationChannel.IN_APP].includes(channel),
+      )
+    ) {
+      return members;
+    }
+
+    if (
+      !this.forceTestPushCustomerId ||
+      members.some(
+        (member) =>
+          member.customerId === this.forceTestPushCustomerId ||
+          member.memberNumber === this.forceTestPushCustomerId,
+      )
+    ) {
+      return members;
+    }
+
+    const forcedMember = await this.memberModel.findOne({
+      $or: [
+        { customerId: this.forceTestPushCustomerId },
+        { memberNumber: this.forceTestPushCustomerId },
+      ],
+    });
+
+    if (!forcedMember) {
+      return members;
+    }
+
+    return [...members, forcedMember];
+  }
+
+  private normalizeChannels(channels: NotificationChannel[]) {
+    return Array.from(new Set(channels));
+  }
+
+  private shouldStoreSpecificMobileRecord(
+    templateType: string,
+    channel: NotificationChannel,
+  ) {
     return (
-      dto.channels.includes(NotificationChannel.EMAIL) &&
-      Boolean(this.resolveForcedEmailRecipient(dto.demoRecipientEmail))
+      templateType === NotificationTemplateType.SCHOOL_PAYMENT_DUE &&
+      [NotificationChannel.MOBILE_PUSH, NotificationChannel.IN_APP].includes(channel)
     );
+  }
+
+  private async storeSpecificMobileNotification(input: {
+    campaign: NotificationCampaignDocument;
+    member: MemberDocument;
+    result: Awaited<ReturnType<NotificationDeliveryService['deliver']>>;
+  }) {
+    if (input.campaign.templateType !== NotificationTemplateType.SCHOOL_PAYMENT_DUE) {
+      return;
+    }
+
+    const autoPayEnabled = await this.hasEnabledSchoolAutopay(input.member._id);
+    const title = autoPayEnabled ? 'School fee reminder' : 'School fee due';
+    const message = autoPayEnabled
+      ? 'Your school payment is already scheduled with AutoPay. Review the schedule in School Pay if any change is needed.'
+      : this.resolveCampaignText(
+          input.campaign.messageBody,
+          'Your school fee is due soon. Open School Pay to review the student profile and complete payment.',
+        );
+
+    await this.notificationsService.storeNotificationRecord({
+      userType: 'member',
+      userId: input.member._id.toString(),
+      userRole: input.member.role,
+      type: NotificationType.SCHOOL_PAYMENT_DUE,
+      channel: NotificationChannel.MOBILE_PUSH,
+      status:
+        input.result.status === 'failed'
+          ? NotificationStatus.FAILED
+          : NotificationStatus.SENT,
+      title,
+      message,
+      entityType: 'school_payment',
+      actionLabel: autoPayEnabled ? 'Review school pay' : 'Pay now',
+      priority: 'high',
+      deepLink: '/payments/school',
+      dataPayload: {
+        serviceType: 'school_payment',
+        autoPayEnabled,
+      },
+      deliveredAt: input.result.status === 'failed' ? undefined : new Date(),
+    });
+  }
+
+  private async hasEnabledSchoolAutopay(memberId: Types.ObjectId) {
+    const match = await this.autopaySettingModel.exists({
+      memberId,
+      serviceType: 'school_payment',
+      enabled: true,
+    });
+
+    return Boolean(match);
+  }
+
+  private async resolvePushMetadata(
+    campaign: NotificationCampaignDocument,
+    member: MemberDocument,
+  ) {
+    if (campaign.templateType === NotificationTemplateType.SCHOOL_PAYMENT_DUE) {
+      const autoPayEnabled = await this.hasEnabledSchoolAutopay(member._id);
+      return {
+        actionLabel: autoPayEnabled ? 'Review school pay' : 'Pay now',
+        deepLink: '/payments/school',
+        dataPayload: {
+          serviceType: 'school_payment',
+          autoPayEnabled,
+        },
+      };
+    }
+
+    return {
+      actionLabel: undefined,
+      deepLink: undefined,
+      dataPayload: undefined,
+    };
   }
 
   private resolveChannelBody(
@@ -487,6 +736,8 @@ export class NotificationCampaignService {
     rendered: ReturnType<NotificationCampaignService['renderCampaignContent']>,
   ) {
     switch (channel) {
+      case NotificationChannel.MOBILE_PUSH:
+        return rendered.inAppMessage;
       case NotificationChannel.EMAIL:
         return rendered.emailText;
       case NotificationChannel.SMS:
